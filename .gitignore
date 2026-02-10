@@ -2,4 +2,21 @@
 .vscode
 old
 auth
-rhetenor/statistics/target
+rhetenor/statistics/target# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Proprietary
+proprietary
+old
+notebooks
+auth
+
+statistics/target

@@ -90,7 +90,7 @@ export function activate(context: vscode.ExtensionContext) {
             outputChannel.append(data.toString());
         });
 
-        child.on('close', (code) => {
+        child.on('close', async (code) => {
             outputChannel.appendLine(`Process exited with code ${code}`);
             if (code === 0) {
                 vscode.window.showInformationMessage('Rhetenor: Backtest completed successfully.');
@@ -99,6 +99,17 @@ export function activate(context: vscode.ExtensionContext) {
                 if (fs.existsSync(outputJson)) {
                     const dataContent = fs.readFileSync(outputJson, 'utf8');
                     const data = JSON.parse(dataContent);
+
+                    // Calculate Statistics
+                    let stats = null;
+                    if (data.pnl_cumulative && Array.isArray(data.pnl_cumulative)) {
+                        try {
+                            stats = await calculateStats(data.pnl_cumulative);
+                        } catch (e: any) {
+                            outputChannel.appendLine(`Error calculating statistics: ${e.message}`);
+                            vscode.window.showWarningMessage('Failed to calculate statistics. Check output for details.');
+                        }
+                    }
 
                     const panel = vscode.window.createWebviewPanel(
                         'rhetenorResult',
@@ -114,8 +125,6 @@ export function activate(context: vscode.ExtensionContext) {
 
                     // Prepare data for Charts
                     // Signal is 1D array. Map to { time, value }
-                    // JSON now contains: signal, timestamps, pnl, position, turnover
-
                     const timestamps = data.timestamps || [];
 
                     const mapData = (arr: any[]) => arr.map((val: any, idx: number) => ({
@@ -135,7 +144,7 @@ export function activate(context: vscode.ExtensionContext) {
                         turnover: turnoverSeries
                     };
 
-                    panel.webview.html = getWebviewContent(panel.webview, context.extensionPath, chartData);
+                    panel.webview.html = getWebviewContent(panel.webview, context.extensionPath, chartData, stats);
                 } else {
                     outputChannel.appendLine(`Output JSON not found at ${outputJson}`);
                 }
@@ -149,12 +158,72 @@ export function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(disposable);
 }
 
-function getWebviewContent(webview: vscode.Webview, extensionPath: string, data: any) {
+function calculateStats(equityCurve: number[]): Promise<any> {
+    return new Promise((resolve, reject) => {
+        const input = {
+            equity_curve: equityCurve,
+            trading_days_per_year: 252.0,
+            risk_free_rate: 0.0
+        };
+
+        const child = cp.spawn('rhetenor-statistics', [], {
+            stdio: ['pipe', 'pipe', 'pipe']
+        });
+
+        let stdout = '';
+        let stderr = '';
+
+        child.stdout.on('data', (data) => {
+            stdout += data.toString();
+        });
+
+        child.stderr.on('data', (data) => {
+            stderr += data.toString();
+        });
+
+        child.on('error', (err) => {
+            reject(new Error(`Failed to start rhetenor-statistics: ${err.message}`));
+        });
+
+        child.on('close', (code) => {
+            if (code === 0) {
+                try {
+                    const stats = JSON.parse(stdout);
+                    resolve(stats);
+                } catch (e) {
+                    reject(new Error(`Failed to parse stats JSON: ${e}`));
+                }
+            } else {
+                reject(new Error(`rhetenor-statistics exited with code ${code}: ${stderr}`));
+            }
+        });
+
+        child.stdin.write(JSON.stringify(input));
+        child.stdin.end();
+    });
+}
+
+function getWebviewContent(webview: vscode.Webview, extensionPath: string, data: any, stats: any) {
     // Get path to lightweight-charts
     const lwChartPathOnDisk = vscode.Uri.file(
         path.join(extensionPath, 'media', 'lightweight-charts.standalone.production.js')
     );
     const lwChartUri = webview.asWebviewUri(lwChartPathOnDisk);
+
+    let statsHtml = '';
+    if (stats) {
+        statsHtml = `
+        <div id="stats-panel">
+            <h3>Performance Report</h3>
+            <table>
+                <tr><td>Sharpe Ratio</td><td>${stats.sharpe_ratio !== null ? stats.sharpe_ratio.toFixed(4) : 'N/A'}</td></tr>
+                <tr><td>Sortino Ratio</td><td>${stats.sortino_ratio !== null ? stats.sortino_ratio.toFixed(4) : 'N/A'}</td></tr>
+                <tr><td>Max Drawdown</td><td>${(stats.max_drawdown * 100).toFixed(2)}%</td></tr>
+                <tr><td>CAGR</td><td>${stats.cagr !== null ? (stats.cagr * 100).toFixed(2) + '%' : 'N/A'}</td></tr>
+                <tr><td>Annual Volatility</td><td>${stats.annual_standard_deviation !== null ? (stats.annual_standard_deviation * 100).toFixed(2) + '%' : 'N/A'}</td></tr>
+            </table>
+        </div>`;
+    }
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -165,13 +234,19 @@ function getWebviewContent(webview: vscode.Webview, extensionPath: string, data:
     <title>Backtest Result</title>
     <script src="${lwChartUri}"></script>
     <style>
-        body { margin: 0; padding: 0; background-color: #1e1e1e; color: #ccc; display: grid; grid-template-rows: 1fr 1fr 1fr 1fr; height: 100vh; }
+        body { margin: 0; padding: 0; background-color: #1e1e1e; color: #ccc; display: grid; grid-template-rows: 1fr 1fr 1fr 1fr 200px; height: 100vh; }
         .chart-container { width: 100%; height: 100%; border-bottom: 1px solid #2B2B43; position: relative; }
         .chart-label { position: absolute; top: 10px; left: 10px; z-index: 100; color: #d1d4f9; font-weight: bold; background: rgba(0,0,0,0.5); padding: 2px 5px; }
-        #debug-log { grid-row: 5; background: #000; color: #0f0; overflow-y: scroll; padding: 10px; font-family: monospace; font-size: 12px; border-top: 1px solid #333; }
+        #debug-log { background: #000; color: #0f0; overflow-y: scroll; padding: 10px; font-family: monospace; font-size: 12px; border-top: 1px solid #333; }
+        #stats-panel { position: absolute; top: 10px; right: 10px; background: rgba(30, 30, 30, 0.9); padding: 10px; border: 1px solid #555; border-radius: 5px; z-index: 1000; color: #eee; }
+        #stats-panel h3 { margin-top: 0; margin-bottom: 10px; border-bottom: 1px solid #555; padding-bottom: 5px; }
+        #stats-panel table { width: 100%; border-collapse: collapse; }
+        #stats-panel td { padding: 4px 8px; font-size: 13px; }
+        #stats-panel tr:nth-child(even) { background-color: rgba(255, 255, 255, 0.05); }
     </style>
 </head>
 <body>
+    ${statsHtml}
     <div id="chart-signal" class="chart-container"><div class="chart-label">Signal</div></div>
     <div id="chart-pnl" class="chart-container"><div class="chart-label">Cumulative PnL</div></div>
     <div id="chart-pos" class="chart-container"><div class="chart-label">Position</div></div>
@@ -242,10 +317,8 @@ function getWebviewContent(webview: vscode.Webview, extensionPath: string, data:
 
             window.addEventListener('resize', () => {
                 charts.forEach(chart => {
-                     // Simple resize logic, ideally bind to container id
-                     // check lightweight-charts docs for specific resize logic per container
+                     // Simple resize logic
                 });
-                // Reload for simplicity on resize or implement ResizeObserver
                 location.reload(); 
             });
         });
